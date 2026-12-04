@@ -6,11 +6,14 @@ Usage:
     python3 client.py -h
     python3 client.py -i server.chapin.edu -p 8080
     python3 client.py -i localhost -p 8080        (local testing)
+    python3 client.py -i server.chapin.edu -p 8080 -a Player_1   (rejoin)
 
 The client resolves the server hostname via DNS, connects over TCP, and
 then reacts to server messages (newline-delimited JSON, see the Sprint 1
 protocol blueprint). It only prompts you when the server expects a move.
-Type QUIT at any prompt (or press Ctrl+C) to leave the game.
+Type QUIT at any prompt to leave the game for good. Ctrl+C (or closing the
+terminal) drops the connection abruptly: the server holds your game for a
+grace period, and re-running the client rejoins it where you left off.
 """
 
 import argparse
@@ -202,8 +205,9 @@ def auto_place_fleet(fleet: list, size: int):
 class BattleshipClient:
     """Holds the client-side view of the game and drives the UI."""
 
-    def __init__(self, sock):
+    def __init__(self, sock, alias=None):
         self.sock = sock
+        self.alias = alias        # player id to reclaim after a dropped link
         self.rfile = sock.makefile("rb")  # buffered reader for readline()
         self.player_id = "Unassigned"
         self.opponent_id = None
@@ -218,7 +222,10 @@ class BattleshipClient:
     # --- main loop -----------------------------------------------------
     def run(self) -> None:
         """Join the game, then handle server messages until it ends."""
-        self.send("CONNECT", {"client": "battleship-cli"})
+        connect_payload = {"client": "battleship-cli"}
+        if self.alias:
+            connect_payload["player_alias"] = self.alias
+        self.send("CONNECT", connect_payload)
         print("Connected. Waiting for the server...")
         handlers = {
             "LOBBY_WAIT": self.on_lobby_wait,
@@ -279,9 +286,17 @@ class BattleshipClient:
 
     def on_state_update(self, payload: dict) -> None:
         """Apply the last attack, redraw, then prompt or wait for a turn."""
+        event = payload.get("event")
+        if event == "PLAYER_DISCONNECTED":
+            # The server is holding the game state; just wait for STATE_RESUME.
+            print(f"\n{payload.get('message', 'Waiting for reconnect...')}")
+            return
         self.pending = None
         last_attack = payload.get("last_attack")
-        if last_attack:
+        if event == "STATE_RESUME":
+            self.restore_state(payload)
+            print(f"\n{payload.get('message', 'The game resumes!')}")
+        elif last_attack:
             self.turn_count += 1
             self.apply_attack(payload.get("target_player"), last_attack)
         else:
@@ -294,6 +309,26 @@ class BattleshipClient:
             self.prompt_attack()
         else:
             print(f"Waiting for {active} to strike...")
+
+    def restore_state(self, payload: dict) -> None:
+        """Rebuild both boards from the server's STATE_RESUME snapshot."""
+        self.player_id = payload.get("assigned_id", self.player_id)
+        self.opponent_id = payload.get("opponent_id", self.opponent_id)
+        self.board_size = payload.get("board_size", self.board_size)
+        self.fleet = payload.get("fleet", self.fleet)
+        self.own_grid = new_grid(self.board_size)
+        self.tracking_grid = new_grid(self.board_size)
+        own = payload.get("own_board", {})
+        tracking = payload.get("tracking_board", {})
+        for key, symbol in (("ships", SHIP), ("hits", HIT), ("misses", MISS)):
+            for row, col in own.get(key, []):
+                self.own_grid[row][col] = symbol
+        for key, symbol in (("hits", HIT), ("misses", MISS)):
+            for row, col in tracking.get(key, []):
+                self.tracking_grid[row][col] = symbol
+        # One turn per shot fired by either side so far.
+        self.turn_count = sum(len(own.get(key, [])) + len(tracking.get(key, []))
+                              for key in ("hits", "misses"))
 
     def on_game_over(self, payload: dict) -> None:
         """Show the final shot, the result and the final score."""
@@ -439,6 +474,10 @@ def parse_args():
     parser.add_argument(
         "-p", "--port", type=port_number, required=True, metavar="PORT",
         help="server TCP port (1024-65535)")
+    parser.add_argument(
+        "-a", "--alias", metavar="PLAYER_ID",
+        help="rejoin as this player (e.g. Player_1) after a dropped "
+             "connection; optional when only one player is missing")
     return parser.parse_args()
 
 
@@ -483,11 +522,15 @@ def main() -> None:
     sock = connect_to_server(server_ip, args.port)
     print(f"[INFO] Connected to {args.hostname}:{args.port}")
 
-    client = BattleshipClient(sock)
+    client = BattleshipClient(sock, args.alias)
     try:
         client.run()
-    except (QuitRequested, KeyboardInterrupt, EOFError):
-        client.quit_game()  # QUIT, Ctrl+C, or stdin closed
+    except QuitRequested:
+        client.quit_game()  # player typed QUIT: leave the game for good
+    except (KeyboardInterrupt, EOFError):
+        # Ctrl+C or stdin closed: drop the link without a DISCONNECT so the
+        # server holds the game state and the player can rejoin.
+        print("\nConnection dropped. Re-run the client to rejoin your game.")
     finally:
         client.close()
 

@@ -13,7 +13,13 @@ Design summary (Sprint 1 protocol/FSM + Sprint 2 concurrency docs):
   * A GameSession holds all shared game state. Every read/write of that
     state happens inside `with state_lock:` (critical section).
   * FSM: LOBBY -> SETUP_PHASE -> ATTACK_PHASE <-> STATE_UPDATE -> GAME_OVER,
-    and TERMINATED on any disconnect / TCP EOF.
+    and TERMINATED on a graceful QUIT, a disconnect before the attack phase,
+    or a reconnect grace period that runs out.
+  * Stateful reconnect (Sprint 5): an abrupt drop during ATTACK_PHASE marks
+    the player TEMPORARILY_DISCONNECTED. All game state is held for
+    RECONNECT_GRACE_SECONDS; a returning client is re-attached to its seat
+    and both players receive a STATE_RESUME snapshot (carried in a
+    STATE_UPDATE message, so the 9 protocol message types are unchanged).
 """
 
 import argparse
@@ -59,6 +65,11 @@ STATE_UPDATE = "STATE_UPDATE"
 GAME_OVER = "GAME_OVER"
 TERMINATED = "TERMINATED"
 FINISHED_STATES = (GAME_OVER, TERMINATED)
+
+# Stateful reconnect (Sprint 5).
+RECONNECT_GRACE_SECONDS = 60  # how long a dropped player's seat is held
+# Disconnect reasons meaning "the link broke", as opposed to "player quit".
+ABRUPT_REASONS = ("CONNECTION_LOST", "TCP_EOF")
 
 # Abrupt-teardown errors we handle explicitly (no bare/broad except).
 CONNECTION_ERRORS = (
@@ -256,6 +267,9 @@ class GameSession:
         self.ready_players = set()   # players whose CONNECT has arrived
         self.boards = {}             # player_id -> {"ships": {}, "shots": set}
         self.active_turn = None      # player_id that may ATTACK right now
+        # player_id -> grace-period Timer. Being in here means the player is
+        # TEMPORARILY_DISCONNECTED (boards, scores and turn are still held).
+        self.reconnect_timers = {}
         # [Carrier_HP, Battleship_HP, Destroyer_HP, Sub_HP, Patrol_HP, Score]
         self.player_scores = {
             player_id: [length for _, length in FLEET] + [0]
@@ -278,6 +292,11 @@ class GameSession:
         """True once the session reached GAME_OVER or TERMINATED."""
         with self.state_lock:
             return self.game_state in FINISHED_STATES
+
+    def awaiting_reconnect(self) -> bool:
+        """True while a player is TEMPORARILY_DISCONNECTED (seat held)."""
+        with self.state_lock:
+            return bool(self.reconnect_timers)
 
     # --- called by the per-client threads -----------------------------
     def process_message(self, player_id: str, message: dict) -> None:
@@ -305,7 +324,10 @@ class GameSession:
                 send_error(conn, "MALFORMED_PACKET", reason)
 
     def handle_disconnect(self, player_id: str, reason: str) -> None:
-        """Remove a player; end the session if it was still in progress."""
+        """Remove a player; end the session if it was still in progress.
+
+        An abrupt drop during ATTACK_PHASE only holds the player's seat.
+        """
         with self.state_lock:  # CRITICAL SECTION: clients + game_state
             if player_id not in self.connected_clients:
                 return  # already handled
@@ -313,12 +335,70 @@ class GameSession:
             if self.game_state in FINISHED_STATES:
                 logger.info("%s connection closed (session over).", player_id)
                 return
+            if self.game_state == ATTACK_PHASE and reason in ABRUPT_REASONS:
+                self.hold_state_locked(player_id, reason)
+                return
+            self.cancel_timers_locked()
             logger.info("%s left mid-session (%s).", player_id, reason)
             self.set_state_locked(TERMINATED, f"{player_id} disconnected")
             for sock in self.connected_clients.values():
                 send_message(sock, "DISCONNECT", {
                     "reason": reason,
                     "message": f"{player_id} left the game. Session over.",
+                })
+                half_close(sock)
+
+    def reattach_player(self, conn, alias):
+        """Give a returning player's new socket back its held seat.
+
+        `alias` is the player id sent in CONNECT (None if the client sent
+        none). Returns (player_id, None) on success, else (None, error).
+        """
+        with self.state_lock:  # CRITICAL SECTION: clients + timers
+            waiting = [pid for pid in PLAYER_IDS
+                       if pid in self.reconnect_timers]
+            if self.game_state != ATTACK_PHASE or not waiting:
+                return None, ("A game is in progress and no player is "
+                              "waiting to reconnect.")
+            if alias is None and len(waiting) > 1:
+                return None, ("Several players are waiting to reconnect; "
+                              "rejoin with -a Player_1 or -a Player_2.")
+            player_id = waiting[0] if alias is None else alias
+            if player_id not in waiting:
+                return None, f"{player_id} is not waiting to reconnect."
+
+            self.reconnect_timers.pop(player_id).cancel()
+            self.connected_clients[player_id] = conn
+            logger.info("%s reconnected; re-bound to the held game state.",
+                        player_id)
+            if self.reconnect_timers:  # opponent still missing: stay paused
+                send_message(conn, "STATE_UPDATE", {
+                    "event": "PLAYER_DISCONNECTED",
+                    "message": "Reconnected. Waiting for "
+                               f"{', '.join(self.reconnect_timers)} "
+                               "to reconnect...",
+                })
+            else:  # everyone is back: STATE_RESUME to both players
+                for pid, sock in self.connected_clients.items():
+                    send_message(sock, "STATE_UPDATE",
+                                 self.resume_payload_locked(pid))
+            return player_id, None
+
+    def on_grace_expired(self, player_id: str) -> None:
+        """Timer thread: the grace period ran out, so end the session."""
+        with self.state_lock:  # CRITICAL SECTION: clients + game_state
+            if (player_id not in self.reconnect_timers
+                    or self.game_state in FINISHED_STATES):
+                return  # the player came back (or the game ended) in time
+            logger.info("%s did not reconnect within %ds.",
+                        player_id, RECONNECT_GRACE_SECONDS)
+            self.cancel_timers_locked()
+            self.set_state_locked(TERMINATED, f"{player_id} did not reconnect")
+            for sock in self.connected_clients.values():
+                send_message(sock, "DISCONNECT", {
+                    "reason": "RECONNECT_TIMEOUT",
+                    "message": f"{player_id} did not reconnect in time. "
+                               "Session over.",
                 })
                 half_close(sock)
 
@@ -332,6 +412,35 @@ class GameSession:
         """Send the same message to every connected player."""
         for sock in self.connected_clients.values():
             send_message(sock, msg_type, payload)
+
+    def hold_state_locked(self, player_id: str, reason: str) -> None:
+        """Abrupt drop mid-battle: keep every board and score, start a timer.
+
+        The player becomes TEMPORARILY_DISCONNECTED: their boards, scores
+        and the active turn stay in memory for RECONNECT_GRACE_SECONDS and
+        the opponent is told to wait.
+        """
+        logger.info("%s TEMPORARILY_DISCONNECTED (%s); holding game state "
+                    "for %ds.", player_id, reason, RECONNECT_GRACE_SECONDS)
+        timer = threading.Timer(RECONNECT_GRACE_SECONDS,
+                                self.on_grace_expired, args=(player_id,))
+        timer.daemon = True  # never keep the server alive on shutdown
+        self.reconnect_timers[player_id] = timer
+        timer.start()
+        notice = self.state_payload_locked(None, None)
+        notice.update({
+            "event": "PLAYER_DISCONNECTED",
+            "disconnected_player": player_id,
+            "message": f"{player_id} disconnected. Waiting for reconnect "
+                       f"({RECONNECT_GRACE_SECONDS}s grace period)...",
+        })
+        self.broadcast_locked("STATE_UPDATE", notice)
+
+    def cancel_timers_locked(self) -> None:
+        """Stop every pending grace timer (the session is ending)."""
+        for timer in self.reconnect_timers.values():
+            timer.cancel()
+        self.reconnect_timers.clear()
 
     def on_connect_locked(self, player_id: str, conn) -> None:
         """LOBBY: wait for Player 2, then move to SETUP_PHASE."""
@@ -381,6 +490,11 @@ class GameSession:
         if self.game_state != ATTACK_PHASE:
             send_error(conn, "WRONG_PHASE",
                        "Attacks are only allowed during the attack phase.")
+            return
+        if self.reconnect_timers:  # game is paused until everyone is back
+            send_error(conn, "OPPONENT_DISCONNECTED",
+                       f"{', '.join(self.reconnect_timers)} disconnected. "
+                       "The game resumes when they reconnect.")
             return
         if self.active_turn != player_id:
             send_error(conn, "NOT_YOUR_TURN",
@@ -451,13 +565,43 @@ class GameSession:
             "ships_remaining": ships_remaining,
         }
 
+    def resume_payload_locked(self, player_id: str) -> dict:
+        """STATE_RESUME body: the usual state plus one player's board view."""
+        opponent_id = other_player(player_id)
+        mine, theirs = self.boards[player_id], self.boards[opponent_id]
+        my_cells = set().union(*mine["ships"].values())
+        enemy_cells = set().union(*theirs["ships"].values())
+        payload = self.state_payload_locked(None, None)
+        payload.update({
+            "event": "STATE_RESUME",
+            "message": "Both players are connected - the game resumes!",
+            "assigned_id": player_id,
+            "opponent_id": opponent_id,
+            "board_size": BOARD_SIZE,
+            "fleet": [{"name": n, "length": ln} for n, ln in FLEET],
+            # My fleet; "shots" on my board were fired by the opponent.
+            "own_board": {
+                "ships": sorted(my_cells),
+                "hits": sorted(mine["shots"] & my_cells),
+                "misses": sorted(mine["shots"] - my_cells),
+            },
+            # My shots at the enemy (stored on the enemy's board).
+            "tracking_board": {
+                "hits": sorted(theirs["shots"] & enemy_cells),
+                "misses": sorted(theirs["shots"] - enemy_cells),
+            },
+        })
+        return payload
+
 
 # ----------------------------------------------------------------------
 # Per-client thread + main accept loop
 # ----------------------------------------------------------------------
-def handle_client(session: GameSession, player_id: str, conn) -> None:
+def handle_client(session: GameSession, player_id: str, conn,
+                  rfile=None) -> None:
     """Thread body: read this player's messages until they disconnect."""
-    rfile = conn.makefile("rb")  # buffered reader -> readline() framing
+    if rfile is None:
+        rfile = conn.makefile("rb")  # buffered reader -> readline() framing
     reason = "UNKNOWN"
     try:
         while True:
@@ -474,6 +618,32 @@ def handle_client(session: GameSession, player_id: str, conn) -> None:
         session.handle_disconnect(player_id, reason)  # -> TERMINATED if live
         rfile.close()
         conn.close()
+
+
+def handle_reconnect(session: GameSession, conn) -> None:
+    """Thread body for a connection that arrives while a seat is held.
+
+    Reads its CONNECT, re-attaches it to the TEMPORARILY_DISCONNECTED
+    player (the optional player_alias picks the seat, otherwise the only
+    waiting seat is used), then serves it like any other client.
+    """
+    rfile = conn.makefile("rb")
+    player_id, error = None, "Expected a CONNECT message to rejoin the game."
+    try:
+        message = receive_message(rfile, "Reconnecting")
+        if message["msg_type"] == "CONNECT":
+            player_id, error = session.reattach_player(
+                conn, message["payload"].get("player_alias"))
+    except ProtocolError as err:
+        error = f"Malformed reconnect request: {err}"
+    if player_id is None:
+        logger.info("Reconnect rejected: %s", error)
+        send_error(conn, "SERVER_FULL", error)
+        rfile.close()
+        conn.close()
+        return
+    threading.current_thread().name = player_id  # readable log lines
+    handle_client(session, player_id, conn, rfile)
 
 
 def reject_connection(conn) -> None:
@@ -539,6 +709,12 @@ def main() -> None:
             if player_id is None and session.is_finished():
                 session = GameSession()  # previous game ended: start fresh
                 player_id = session.assign_player(conn)
+            if player_id is None and session.awaiting_reconnect():
+                logger.info("Connection from %s:%d may be a returning player",
+                            *addr)
+                threading.Thread(target=handle_reconnect,
+                                 args=(session, conn), daemon=True).start()
+                continue
             if player_id is None:
                 logger.info("Rejected %s: game full / in progress", addr)
                 reject_connection(conn)
