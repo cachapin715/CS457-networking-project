@@ -16,21 +16,27 @@
 
 ### Part A.3: Stateful Reconnection Console Logs
 ![alt text](image-11.png)
+
 ***Client1 disconnecting from the game and starting 60s grace period***
 <br><br><br><br>
 ![alt text](image-12.png)
+
 ***Client2 informed of Client1 disconnect and about start of grace period***
 <br><br><br><br>
 ![alt text](image-13.png)
+
 ***Server log indicating TCP EOF received from Client1 and holding the game state during the grace period***
 <br><br><br><br>
 ![alt text](image-14.png)
+
 ***Client1 re-running the client.py code to reconnect, with successful reconnect message***
 <br><br><br><br>
 ![alt text](image-15.png)
+
 ***Client2 informed that Client1 has reconnected and game is successfully resuming***
 <br><br><br><br>
 ![alt text](image-16.png)
+
 ***Server log indicating succsesful reconnect of Client1 and game state being reloaded and resumed***
 <br><br><br><br>
 
